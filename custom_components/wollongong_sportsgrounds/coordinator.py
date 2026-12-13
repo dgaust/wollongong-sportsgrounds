@@ -16,10 +16,10 @@ from html import unescape
 import logging
 import re
 
-import aiohttp
+from curl_cffi import CurlError
+from curl_cffi import requests as curl_requests
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -47,30 +47,18 @@ _LAST_CHANGED_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FETCH_TIMEOUT = aiohttp.ClientTimeout(total=30)
+_FETCH_TIMEOUT = 30  # seconds
 
-# The council site rejects non-browser clients (HTTP 403), so present as a
-# current desktop Chrome — a full, self-consistent header set (User-Agent,
-# Accept*, Sec-Fetch-* and client hints) rather than a bare User-Agent.
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    ),
-    "Accept": (
-        "text/html,application/xhtml+xml,application/xml;q=0.9,"
-        "image/avif,image/webp,image/apng,*/*;q=0.8"
-    ),
-    "Accept-Language": "en-AU,en;q=0.9",
-    "Upgrade-Insecure-Requests": "1",
-    "Sec-Fetch-Dest": "document",
-    "Sec-Fetch-Mode": "navigate",
-    "Sec-Fetch-Site": "none",
-    "Sec-Fetch-User": "?1",
-    "sec-ch-ua": '"Not/A)Brand";v="8", "Chromium";v="126", "Google Chrome";v="126"',
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
-}
+# The council site sits behind Cloudflare, which blocks clients by TLS
+# fingerprint (JA3/JA4), not by HTTP headers: Python's own TLS stack (aiohttp)
+# gets a 403 no matter what User-Agent/headers it sends. curl_cffi performs the
+# handshake with a real browser's TLS fingerprint, which Cloudflare accepts.
+# "chrome" tracks a recent desktop Chrome as curl_cffi is upgraded.
+_IMPERSONATE = "chrome"
+
+# curl_cffi/impersonate already sends a browser-consistent header set; we only
+# nudge the language to match a local (NSW) visitor.
+_EXTRA_HEADERS = {"Accept-Language": "en-AU,en;q=0.9"}
 
 # Minimum gap between successive requests to the council host, so a poll with
 # several configured grounds trickles rather than bursts. Combined with the
@@ -140,16 +128,28 @@ async def async_fetch_grounds(hass: HomeAssistant) -> dict[str, Ground]:
     return grounds
 
 
+def _get_text(url: str) -> str:
+    """Blocking GET via curl_cffi with a browser-impersonated TLS handshake.
+
+    Runs in the executor (``_async_get_text``) because curl_cffi is a
+    synchronous libcurl binding; one fetch every 15 minutes plus a handful of
+    detail pages is far too little to warrant its async session.
+    """
+    resp = curl_requests.get(
+        url,
+        impersonate=_IMPERSONATE,
+        headers=_EXTRA_HEADERS,
+        timeout=_FETCH_TIMEOUT,
+    )
+    resp.raise_for_status()
+    return resp.text
+
+
 async def _async_get_text(hass: HomeAssistant, url: str) -> str:
     """GET a URL and return its text, wrapping errors as UpdateFailed."""
-    session = async_get_clientsession(hass)
     try:
-        async with session.get(
-            url, headers=BROWSER_HEADERS, timeout=_FETCH_TIMEOUT
-        ) as resp:
-            resp.raise_for_status()
-            return await resp.text()
-    except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+        return await hass.async_add_executor_job(_get_text, url)
+    except CurlError as err:
         raise UpdateFailed(f"Error fetching {url}: {err}") from err
 
 
@@ -198,7 +198,7 @@ class SportsgroundsCoordinator(DataUpdateCoordinator[dict[str, Ground]]):
                 grounds[slug] = replace(
                     grounds[slug], last_changed=when, last_changed_raw=raw
                 )
-            except (UpdateFailed, aiohttp.ClientError, asyncio.TimeoutError) as err:
+            except (UpdateFailed, CurlError) as err:
                 # A transient detail-page error: keep the last known value
                 # rather than blanking the timestamp for one poll.
                 _LOGGER.debug("Detail fetch failed for %s: %s", slug, err)

@@ -147,6 +147,14 @@ the Home Assistant log (**Settings → System → Logs**, from the frontend).
 - The page is server-rendered HTML; the integration parses it directly (no
   browser, no API key). If Council changes the page markup the entities go
   unavailable rather than reporting stale data.
+- Council's site is behind Cloudflare, which blocks ordinary Python HTTP
+  clients by their TLS fingerprint (returning `403`) regardless of the headers
+  sent. The integration therefore fetches with
+  [`curl_cffi`](https://pypi.org/project/curl_cffi/), which performs the TLS
+  handshake as a real Chrome would. Home Assistant installs it automatically.
+  Prebuilt wheels cover `amd64` and `aarch64` (HA OS VMs, Pi 4/5, most
+  containers); on 32-bit `armv7` installs there is no wheel, so the dependency
+  would have to compile from source.
 
 ## Notes
 
